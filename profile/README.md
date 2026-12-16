@@ -1,35 +1,94 @@
-# KNU-EMB
+# KNU-EMB · 2층 엘리베이터 제어 시스템
 
-Embedded Elevator Control System  
 국립공주대학교 임베디드 시스템 Term Project · 2026
 
-KNU-EMB는 Raspberry Pi 4 Model B를 기반으로 실제 엘리베이터의 동작을 구현하는 **임베디드 엘리베이터 제어 시스템(Embedded Elevator Control System)** 프로젝트입니다.
+Raspberry Pi 4 Model B에서 버튼 6개로 엘리베이터를 호출하고, 내부와 각 층의 패널에서 운행 상태를 확인하는 교육용 프로젝트입니다. Linux 커널 드라이버 4개가 실제 회로의 입출력을 담당합니다. C 응용 프로그램은 모터나 위치 센서 없이 타이머와 화면 애니메이션으로 층 이동과 문 개폐를 표현합니다.
 
-Linux 커널 디바이스 드라이버를 직접 구현하여 GPIO 기반의 하드웨어를 제어하며, 사용자 영역의 응용 프로그램과 커널 영역의 디바이스 드라이버를 연동하여 2층 엘리베이터의 층 선택, 호출, 운행 방향 표시, 문 개폐 및 도착 알림 기능을 구현하는 것을 목표로 합니다.
+[소스 코드](https://github.com/KNU-EMB/modules) · [회로 구성과 빌드 방법](https://github.com/KNU-EMB/modules/blob/main/README.md) · [응용 프로그램 실행 옵션](https://github.com/KNU-EMB/modules/blob/main/application/README.md)
 
-## Team Members
+## 모의 운행으로 시작하기
 
-KNU-EMB는 국립공주대학교 임베디드 시스템 Term Project를 위해 구성된 3인 개발팀입니다.
+Linux에서 Git, Make, C 컴파일러가 있으면 Raspberry Pi 없이 왕복 운행을 확인할 수 있습니다.
 
-각 구성원은 하드웨어 회로 설계, 커널 디바이스 드라이버 개발, 응용 프로그램 구현 및 시스템 통합 과정에 참여하며 협업을 통해 시스템을 완성해 나가고 있습니다.
+```sh
+git clone https://github.com/KNU-EMB/modules.git
+cd modules/application
+make
+printf '25\n' | ./elevator --mock
+```
+
+첫 입력 `2`는 내부의 2층 버튼이고, 다음 입력 `5`는 1층 승강장의 상행 호출입니다. 엘리베이터는 1층에서 출발해 2층에서 문을 열고 닫은 뒤, 대기 중인 호출에 따라 1층으로 돌아옵니다.
+
+직접 조작하려면 `./elevator --mock`을 실행하고 아래 이벤트 번호를 입력한 뒤 Enter를 누르세요. `q`를 입력하면 종료합니다.
+
+| 패널 | 버튼과 이벤트 번호 | 도트 매트릭스 표시 |
+| --- | --- | --- |
+| 내부(IN) | `1` 1층 · `2` 2층 · `3` 열림 · `4` 닫힘 | 이동 방향과 문 개폐 애니메이션 |
+| 1층(OUT1) | `5` 상행 호출 | 이동 중에는 방향, 정지 중에는 1층 문 상태 |
+| 2층(OUT2) | `6` 하행 호출 | 이동 중에는 방향, 정지 중에는 2층 문 상태 |
+
+## 운행 규칙
+
+- **출발과 도착** — 문이 완전히 닫히면 출발합니다. 이동하는 3초 동안 세 패널의 7세그먼트는 출발 층을 표시합니다. 도착하면 세 표시기가 동시에 바뀌고 부저가 0.5초간 울립니다.
+- **호출 처리** — 이동 중에도 층 요청을 저장하고 같은 층의 중복 요청은 하나로 합칩니다. 이동 중에는 열림·닫힘 버튼을 무시합니다.
+- **문 개폐** — 문을 여는 데 1초, 열린 상태를 유지하는 데 3초, 닫는 데 1초가 걸립니다. 문이 열려 있을 때 열림 버튼을 누르거나 현재 층을 호출하면 유지 시간을 다시 셉니다. 닫히는 중이면 그 위치에서 다시 열립니다.
+
+## 시스템 구성
+
+```mermaid
+flowchart LR
+    keys["버튼 6개"] --> btn["/dev/button"]
+    btn -->|"read()"| app["응용 프로그램<br/>호출 대기열과 운행 상태 관리"]
+    app -->|"write()"| seg["/dev/7-segment"]
+    app -->|"write()"| dot["/dev/dot-matrix"]
+    app -->|"write()"| buzz["/dev/buzzer"]
+    seg --> floor["현재 층 × 3"]
+    dot --> panels["방향과 문 상태 × 3"]
+    buzz --> sound["도착 알림"]
+```
+
+[응용 프로그램](https://github.com/KNU-EMB/modules/blob/main/application/README.md)은 20ms마다 타이머를 갱신한 뒤 비차단 방식으로 버튼 이벤트를 최대 32개 읽습니다. 네 드라이버는 `ioremap()`으로 BCM2711의 GPIO 레지스터에 직접 접근합니다.
+
+| 드라이버 문서 | BCM GPIO | 처리 방식 |
+| --- | --- | --- |
+| [Button](https://github.com/KNU-EMB/modules/blob/main/button/README.md) | 5, 6, 12, 16, 13, 26 | 약 5ms마다 입력을 읽고 30ms 이상 안정된 누름을 한 번만 기록합니다. FIFO에는 이벤트를 최대 32개 저장합니다. |
+| [7-Segment](https://github.com/KNU-EMB/modules/blob/main/7-segment/README.md) | DS 17, SH 27, ST 18 | 74HC595 3개에 같은 층의 숫자 패턴을 전송해 세 표시기를 함께 갱신합니다. |
+| [Dot-Matrix](https://github.com/KNU-EMB/modules/blob/main/dot-matrix/README.md) | DS 23, SH 24, ST 25 | 74HC595 6개로 8×8 매트릭스(788BS) 3개를 구동합니다. 고해상도 타이머가 약 1ms마다 표시할 행을 바꿉니다. |
+| [Buzzer](https://github.com/KNU-EMB/modules/blob/main/buzzer/README.md) | 22 | 응용 프로그램이 보낸 1바이트 값으로 NPN 트랜지스터에 연결된 능동 부저를 켜고 끕니다. |
+
+## 실제 회로에서 실행하기
+
+[배선과 빌드 안내](https://github.com/KNU-EMB/modules/blob/main/README.md)에 따라 **3.3V 전원**과 GPIO 핀 사용 상태를 확인하세요. 드라이버가 핀을 커널에 예약하지 않으므로 다른 장치와 핀을 공유하지 마세요.
+
+1. Pi에서 실행 중인 커널에 맞춰 드라이버 4개와 앱을 빌드하고 전송합니다.
+2. Pi의 저장소 루트에서 `bash application/scripts/application_check.sh`를 실행합니다. 모듈은 Buzzer → Button → Dot-Matrix → 7-Segment 순서로 적재합니다.
+3. 버튼 6개를 눌러 세 패널의 표시와 도착음을 확인합니다. 각 장치는 한 번에 하나의 프로그램만 열 수 있으므로 개별 점검 스크립트는 앱 종료 후 실행합니다.
+
+### 검증 범위
+
+2026년 12월 13일 실제 회로에서 버튼 6개, 세 패널(IN·OUT1·OUT2), 도착 부저를 연동한 운행을 확인했습니다. 핀 점유 충돌과 `SIGKILL` 종료 후 소등은 별도 확인이 필요합니다.
+
+[커널 모듈 통합 검사](https://github.com/KNU-EMB/modules/blob/main/application/README.md#실제-커널-모듈-통합-확인)는 가상 버튼 입력으로 FIFO, `poll()`, 장치 독점 열기를 점검합니다. 출력 장치는 실제 GPIO를 사용하므로 모든 장치 접근을 생략하는 `--mock`과 실행 환경이 다릅니다.
+
+## 팀원
 
 <table>
   <tr>
-    <td align="center" width="25%">
+    <td align="center" width="33%">
       <a href="https://github.com/ondacloud">
         <img src="https://github.com/ondacloud.png" width="110" alt="ondacloud"/><br/>
         <b>ondacloud</b>
       </a><br/>
       <sub>Button & Application</sub>
     </td>
-    <td align="center" width="25%">
+    <td align="center" width="33%">
       <a href="https://github.com/irnchk">
         <img src="https://github.com/irnchk.png" width="110" alt="irnchk"/><br/>
         <b>irnchk</b>
       </a><br/>
       <sub>Dot Matrix</sub>
     </td>
-    <td align="center" width="25%">
+    <td align="center" width="33%">
       <a href="https://github.com/hambeau014-design">
         <img src="https://github.com/hambeau014-design.png" width="110" alt="hambeau014-design"/><br/>
         <b>hambeau014-design</b>
@@ -38,285 +97,3 @@ KNU-EMB는 국립공주대학교 임베디드 시스템 Term Project를 위해 �
     </td>
   </tr>
 </table>
-
-## 기술 스택 (Tech Stack)
-
-| Layer | Technologies |
-| --- | --- |
-| Hardware | Raspberry Pi 4 Model B, BCM2711, GPIO |
-| Operating System | Linux, Custom Linux Kernel 6.18 |
-| Kernel Space | Linux Kernel Module, Character Device Driver, MMIO |
-| User Space | C, POSIX System Call |
-| Hardware Control | GPIO Register, Interrupt, High Resolution Timer |
-| Communication | `open()`, `read()`, `write()`, `ioctl()` |
-| Synchronization | Semaphore, Spinlock, FIFO |
-| Build & Test | GCC, Makefile, Bash Script |
-
-## 프로젝트 저장소 (Repositories)
-
-| Repository | Description |
-| --- | --- |
-| [Modules](https://github.com/KNU-EMB/Modules) | 커널 디바이스 드라이버, 하드웨어 제어 및 통합 응용 프로그램 |
-
-### 모듈 구성 (Modules)
-
-| Module | Description |
-| --- | --- |
-| [Button](https://github.com/KNU-EMB/Modules/tree/main/button) | GPIO 인터럽트 기반 버튼 입력 및 이벤트 처리 |
-| [7-Segment](https://github.com/KNU-EMB/Modules/tree/main/7-segment) | 엘리베이터의 현재 층 정보 표시 |
-| [Dot-Matrix](https://github.com/KNU-EMB/Modules/tree/main/dot-matrix) | 운행 방향 및 문 개폐 상태 표시 |
-| [Buzzer](https://github.com/KNU-EMB/Modules/tree/main/buzzer) | 목적 층 도착 시 알림음 출력 |
-| [Application](https://github.com/KNU-EMB/Modules/tree/main/application) | 각 디바이스 드라이버를 연동하는 통합 제어 프로그램 |
-
-## 주요 기능 (Key Features)
-
-| 기능 | 설명 |
-| --- | --- |
-| 층 선택 | 엘리베이터 내부에서 1층 또는 2층 선택 |
-| 외부 호출 | 1층의 상행 호출 및 2층의 하행 호출 |
-| 운행 방향 표시 | 8×8 Dot Matrix를 이용한 상행·하행 방향 표시 |
-| 현재 층 표시 | 7-Segment를 이용한 현재 층 정보 표시 |
-| 문 열림 | 내부 버튼을 통한 문 열림 상태 제어 |
-| 문 닫힘 | 내부 버튼을 통한 문 닫힘 상태 제어 |
-| 도착 알림 | 목적 층에 도착하면 Buzzer를 통해 알림음 출력 |
-| 이벤트 처리 | GPIO 인터럽트 및 FIFO 기반 버튼 이벤트 처리 |
-| 상태 관리 | 현재 층, 목적 층, 운행 방향 및 문 개폐 상태 관리 |
-| 모듈 검증 | 디바이스 드라이버별 테스트 프로그램 및 점검 스크립트 |
-
-## 하드웨어 구성 (Hardware Configuration)
-
-### 주요 하드웨어 (Hardware Components)
-
-| Component | Model | Description |
-| --- | --- | --- |
-| Single Board Computer | Raspberry Pi 4 Model B | 전체 시스템 제어 |
-| SoC | Broadcom BCM2711 | GPIO 레지스터 및 인터럽트 제어 |
-| Push Button | Tactile Switch | 층 선택, 외부 호출 및 문 개폐 입력 |
-| 7-Segment | 5161AS | 현재 층 표시 |
-| Dot Matrix | 788BS | 운행 방향 및 문 개폐 상태 표시 |
-| Shift Register | 74HC595N | GPIO 출력 확장 및 디스플레이 제어 |
-| Active Buzzer | TMB12A05 | 목적 층 도착 알림 |
-| Resistor | - | 전류 제한 및 회로 보호 |
-| Breadboard | - | 하드웨어 회로 구성 |
-
-### 엘리베이터 제어 패널 (Control Panel)
-
-엘리베이터 내부(IN)와 각 층의 외부 호출 패널(OUT1, OUT2)을 구분하여 하드웨어를 구성합니다.
-
-| 구분 | 입력 장치 | 출력 장치 |
-| --- | --- | --- |
-| IN | 1층, 2층, 문 열림, 문 닫힘 버튼 | 7-Segment, Dot Matrix, Buzzer |
-| OUT1 | 상행 호출 버튼 | 7-Segment, Dot Matrix |
-| OUT2 | 하행 호출 버튼 | 7-Segment, Dot Matrix |
-
-## 시스템 아키텍처 (System Architecture)
-
-### 전체 시스템 구성 (System Architecture)
-
-```mermaid
-flowchart TB
-    subgraph userspace["User Space"]
-        app["Elevator Control Application"]
-        state["Elevator State Management"]
-        event["Button Event Processing"]
-        
-        app <--> state
-        event --> app
-    end
-
-    subgraph interface["System Call Interface"]
-        syscall["open · read · write · ioctl · close"]
-    end
-
-    subgraph kernel["Kernel Space · Linux Kernel"]
-        button["Button Driver"]
-        fnd["7-Segment Driver"]
-        dot["Dot Matrix Driver"]
-        buzzer["Buzzer Driver"]
-
-        gpio["BCM2711 GPIO Registers"]
-        irq["GPIO Interrupt"]
-        timer["High Resolution Timer"]
-
-        button <--> irq
-        button --> gpio
-        fnd --> gpio
-        dot --> gpio
-        timer --> dot
-        buzzer --> gpio
-    end
-
-    subgraph hardware["Hardware Layer"]
-        switches["Push Buttons"]
-        shift["74HC595 Shift Register"]
-        display["7-Segment"]
-        matrix["8×8 Dot Matrix"]
-        sound["Active Buzzer"]
-    end
-
-    app <--> syscall
-
-    syscall <--> button
-    syscall --> fnd
-    syscall --> dot
-    syscall --> buzzer
-
-    switches --> irq
-    gpio --> shift
-    gpio --> sound
-    shift --> matrix
-    shift --> display
-```
-
-- **User Space:** 엘리베이터의 상태 관리, 버튼 이벤트 처리, 운행 판단 및 각 디바이스 드라이버 제어를 담당합니다.
-- **System Call Interface:** 시스템 콜을 통해 사용자 영역과 커널 영역 간 데이터를 전달합니다.
-- **Kernel Space:** 각 하드웨어에 대한 독립적인 Character Device Driver를 구성합니다.
-- **GPIO Control:** BCM2711의 GPIO 레지스터를 메모리에 매핑하여 하드웨어를 직접 제어합니다.
-- **Hardware Layer:** Push Button, 7-Segment, Dot Matrix, Buzzer 및 Shift Register로 구성됩니다.
-
-### 커널 디바이스 드라이버 구성 (Device Driver Architecture)
-
-```mermaid
-flowchart LR
-    app["Elevator Application"]
-
-    subgraph dev["Character Device Interface"]
-        button["Button Device"]
-        fnd["7-Segment Device"]
-        dot["Dot Matrix Device"]
-        buzzer["Buzzer Device"]
-    end
-
-    subgraph driver["Linux Kernel Modules"]
-        bd["Button Driver"]
-        fd["7-Segment Driver"]
-        dd["Dot Matrix Driver"]
-        bz["Buzzer Driver"]
-    end
-
-    app -->|"read()"| button
-    app -->|"write()"| fnd
-    app -->|"write() / ioctl()"| dot
-    app -->|"출력 제어"| buzzer
-
-    button <--> bd
-    fnd --> fd
-    dot --> dd
-    buzzer --> bz
-
-    bd --> gpio["GPIO Register"]
-    fd --> gpio
-    dd --> gpio
-    bz --> gpio
-```
-
-각 디바이스 드라이버는 독립적인 커널 모듈로 설계하며, 사용자 영역의 응용 프로그램에서 시스템 콜을 통해 제어합니다.
-
-### 버튼 이벤트 처리 흐름 (Button Event Flow)
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User as 사용자
-    participant BTN as Push Button
-    participant GPIO as BCM2711 GPIO
-    participant IRQ as Interrupt Handler
-    participant FIFO as Event FIFO
-    participant APP as Elevator Application
-
-    APP->>FIFO: read()를 통한 이벤트 대기
-    User->>BTN: 버튼 입력
-    BTN->>GPIO: Falling Edge 발생
-    GPIO->>IRQ: GPIO Interrupt
-    IRQ->>IRQ: 이벤트 확인 및 인터럽트 상태 초기화
-    IRQ->>FIFO: 버튼 이벤트 저장
-    IRQ->>IRQ: Semaphore 증가
-    FIFO-->>APP: 버튼 이벤트 전달
-    APP->>APP: 엘리베이터 상태 확인 및 동작 결정
-```
-
-- Push Button은 내부 Pull-up 저항을 사용합니다.
-- 버튼 입력 시 HIGH에서 LOW로 변경되는 Falling Edge를 감지합니다.
-- 인터럽트 핸들러에서 버튼 이벤트를 FIFO에 저장합니다.
-- Spinlock을 통해 이벤트 FIFO의 동시 접근을 보호합니다.
-- Semaphore를 이용하여 이벤트가 발생할 때까지 응용 프로그램의 읽기 요청을 대기시킵니다.
-- 층 이동 및 문 개폐 판단은 커널 모듈이 아닌 사용자 영역의 응용 프로그램에서 수행하도록 설계합니다.
-
-### 엘리베이터 운행 흐름 (Elevator Control Flow)
-
-```mermaid
-flowchart TD
-    start["시스템 초기화"] --> idle["대기 상태"]
-    idle --> input["버튼 이벤트 수신"]
-    input --> type{"이벤트 종류"}
-
-    type -->|"층 선택 / 외부 호출"| floor{"현재 층과 목적 층 비교"}
-    type -->|"문 열림"| doorcheck{"정지 상태?"}
-    type -->|"문 닫힘"| close["문 닫힘"]
-
-    floor -->|"현재 층 = 목적 층"| open["문 열림"]
-    floor -->|"현재 층 < 목적 층"| up["문 닫힘 후 상행 운행"]
-    floor -->|"현재 층 > 목적 층"| down["문 닫힘 후 하행 운행"]
-
-    up --> direction["Dot Matrix 운행 방향 표시"]
-    down --> direction
-
-    direction --> move["층 이동 시뮬레이션"]
-    move --> display["7-Segment 현재 층 갱신"]
-    display --> arrival{"목적 층 도착?"}
-
-    arrival -->|"No"| move
-    arrival -->|"Yes"| stop["운행 종료"]
-    stop --> buzzer["Buzzer 도착 알림"]
-    buzzer --> open
-
-    doorcheck -->|"Yes"| open
-    doorcheck -->|"No"| idle
-
-    open --> idle
-    close --> idle
-```
-
-### 엘리베이터 상태 관리 (State Management)
-
-```mermaid
-stateDiagram-v2
-    [*] --> Idle
-
-    Idle --> MovingUp: 상행 요청
-    Idle --> MovingDown: 하행 요청
-    Idle --> DoorOpen: 문 열림 요청
-
-    MovingUp --> Arrived: 목적 층 도착
-    MovingDown --> Arrived: 목적 층 도착
-
-    Arrived --> DoorOpen: 도착 알림 및 문 열림
-    DoorOpen --> DoorClosed: 문 닫힘
-    DoorClosed --> Idle
-```
-
-## 디바이스 드라이버 설계 (Device Driver Design)
-
-| Module | Implementation |
-| --- | --- |
-| Button | GPIO Interrupt, Falling Edge, Pull-up, FIFO, Semaphore, Spinlock |
-| 7-Segment | GPIO 출력 및 숫자 패턴 제어 |
-| Dot Matrix | 74HC595, Multiplexing, High Resolution Timer |
-| Buzzer | GPIO 출력 기반 알림 제어 |
-| Application | Event Processing, State Machine, Device Control |
-
-### GPIO 직접 제어 (GPIO Register Control)
-
-Raspberry Pi 4 Model B의 BCM2711 GPIO 물리 주소를 `ioremap()`으로 매핑하여 GPIO 레지스터에 접근합니다.
-
-| Register | Description |
-| --- | --- |
-| GPFSEL | GPIO 입력 및 출력 기능 설정 |
-| GPSET | GPIO 출력 HIGH 설정 |
-| GPCLR | GPIO 출력 LOW 설정 |
-| GPLEV | GPIO 입력 상태 확인 |
-| GPEDS | GPIO 이벤트 상태 확인 |
-| GPFEN | Falling Edge 이벤트 감지 설정 |
-| GPPUPPDN | 내부 Pull-up 및 Pull-down 설정 |
-
-기존 GPIO 제어 라이브러리에 의존하지 않고 GPIO 레지스터를 직접 제어하는 방식으로 디바이스 드라이버를 구현합니다.
